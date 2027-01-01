@@ -45,6 +45,11 @@ export function summary(c: Contact) {
     source: c.source,
   };
 }
+export function forConversation(db: DB, conversation: string) {
+  return [...contacts(db).values()].find(
+    (c) => c.conversation === conversation,
+  );
+}
 export function lookup(db: DB, alias: string) {
   const c = contacts(db).get(alias);
   check(c, "CONTACT_NOT_FOUND");

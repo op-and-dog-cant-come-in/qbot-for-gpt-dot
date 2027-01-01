@@ -10,7 +10,7 @@
 | --- | --- |
 | 消息接收 | 单个机器人同时接收多个群聊和私聊的消息 |
 | 消息发送 | 群聊支持文本、Markdown 和图文卡片，私聊支持文本 |
-| 图片读取 | 按需下载 PNG、JPEG、GIF 和 WebP，单张上限 10 MiB |
+| 图片读取 | 自动缓存当前待办的 PNG、JPEG、GIF 和 WebP，单张上限 10 MiB |
 | Agent 通知 | WinApp 桌面消息或 Gmail 邮件，同一时间只启用一种 |
 | 权限控制 | 按会话绑定本地别名，分别授权和撤销发送权限 |
 
@@ -119,6 +119,26 @@ qbot status
 
 如果 Dot 未打开、存在多个 Dot 页面或输入框已有草稿，提醒会留在队列中等待重试。发送结果不确定时，服务会停止自动重发，可通过 `qbot status` 的 `notification.lastError` 和 `qbot inbox` 排查。
 
+第一次投递桌面提醒时，后台会启动隐藏的 Windows PowerShell 只读助手，通过 UI Automation 缓存 Dot 窗口。后续提醒复用同一助手和窗口，仍会检查窗口归属、其他 Dot 窗口、当前页面和草稿。窗口失效时重新定位。写入和点击仍由 WinApp CLI 执行，写入后还会核对窗口、输入框和提醒全文。助手不可用时，仅在尚未写入前可回退到原 WinApp 流程。
+
+窗口缓存只保存在内存中。通知失败时清除缓存，下次投递重新定位。停服或后台检测到通知方式切换后，助手会退出。独立运行的 `qbot notify check winapp` 仍检查原 WinApp 路径，不能用于测量后台复用窗口的耗时。
+
+查看最近一批通知的耗时（毫秒）：
+
+```powershell
+(qbot status | ConvertFrom-Json).data.notification.lastTiming
+```
+
+| 字段 | 计时范围 |
+| --- | --- |
+| `queueMs` | 本批第一条消息入库到本次取出，含合并、排队及重试等待 |
+| `prepareMs` | WinApp 定位 Dot、核对输入框和草稿 |
+| `submitMs` | 写入提醒、复核内容并点击发送，邮件模式下为邮件提交耗时 |
+| `confirmMs` | 点击后检查发送结果 |
+| `totalMs` | 本批第一条消息入库到本次通知尝试结束 |
+
+仅保存最近一次已结束的尝试，包含失败的尝试。尚无记录或未执行的阶段显示为 `null`。计时从本机入库开始，不包含 QQ 推送和 Dot 生成回复的时间。可用 `mode`、`finishedAt` 和 `batchSize` 核对通知方式、结束时间和批次大小。
+
 <details>
 <summary>使用 Gmail 邮件通知</summary>
 
@@ -176,9 +196,24 @@ qbot history --target test --before $eventId --limit 5
 qbot attachment download --event-id $eventId --index 0
 ```
 
-即使正文为空，消息也可能包含图片。根据 `attachments` 中从 0 开始的 `index` 下载指定附件，然后从 `data.path` 读取本地文件。下载不会改变待办状态。
+即使正文为空，消息也可能包含图片。`inspect` 默认自动下载已授权且没有发送记录的当前待办中的前 4 张支持的图片。可直接打开 `data.message.attachments[i].path`，`cached` 表示是否复用了本地文件。单张失败时保留元数据并返回 `error`，不影响正文和其他图片。只需元数据时使用 `qbot inspect --event-id $eventId --no-images`。
 
-### 主动发送与回复
+历史消息只返回附件元数据。需要查看历史图片或标有 `AUTO_DOWNLOAD_LIMIT` 的图片时，用对应消息的事件 ID 和从 0 开始的附件 `index` 单独下载，从 `data.path` 读取本地文件。下载不会改变待办状态。
+
+### 处理一条待办
+
+已授权的日常回复通常只需要两次调用。先核对目标、权限、消息时间和内容，确认需要回复后再执行第二条命令。
+
+```powershell
+qbot inspect --event-id $eventId --context 5
+'收到，谢谢！' | qbot respond --event-id $eventId --stdin
+```
+
+`inspect` 返回连接状态、原消息（含附件索引）、目标别名 `target`、发送权限 `canSend`、固定请求 ID 和已有发送状态 `sendStatus`。仅当消息为 `pending`、目标已授权且 `sendStatus` 为空时发起新回复。`--context` 默认 0，最多 50 条，只返回已授权会话中该事件之前的消息，从新到旧。
+
+`respond` 自动匹配原会话并复核权限，固定使用 `reply-$eventId`。支持 `--dry-run` 和 `--type`。QQ 接受后自动标记为 `handled`，无需再执行 `ack`。相同请求已成功时返回 `duplicate`，变更正文或类型会触发 `REQUEST_CONFLICT`。拒绝或结果未知时保留待办，请核实原请求，避免换 ID 重发。
+
+### 主动发送与手动回复
 
 正文通过 UTF-8 标准输入传递。以下两条命令都使用 `--dry-run`，只预览，不联网或占用请求 ID。
 
@@ -208,7 +243,7 @@ qbot send status --request-id $replyId
 | `rejected` | 平台明确拒绝，请检查权限或消息内容 |
 | `unknown` | 无法确认是否已送达，先核实结果，避免换 ID 重发 |
 
-确认回复已被平台接受后运行 `qbot ack --event-id $eventId --state handled`。无需回复时使用 `ignored`。`ack` 只更新本地状态，不向 QQ 发消息。
+使用 `reply` 手动回复时，确认平台已接受后运行 `qbot ack --event-id $eventId --state handled`。无需回复时使用 `ignored`。`ack` 只更新本地状态，不向 QQ 发消息。
 
 所有命令向标准输出写入单个 JSON 对象，包含 `ok`、`data` 和 `error`。退出码 `0` 表示成功，`1` 表示一般错误，`2` 表示参数错误，`3` 表示发送受限或目标不匹配，`4` 表示发送结果未知。
 
@@ -220,7 +255,7 @@ qbot send status --request-id $replyId
 | --- | --- |
 | `.env` | QQ 机器人凭证及可选的邮件配置 |
 | `data/` | SQLite 数据库，保存消息、绑定、权限和发送记录 |
-| `attachments/` | 按需下载的图片，再次下载时清理超过 24 小时的缓存 |
+| `attachments/` | 自动或手动下载的图片，再次下载时清理超过 24 小时的缓存 |
 | `profiles/persona.md` | 机器人的角色、语气和行为边界 |
 | `profiles/friends.md` | 好友画像，也可按 `sender` 拆分至 `profiles/friends/<sender>.md` |
 
@@ -275,6 +310,6 @@ sequenceDiagram
 
 `qbot` 使用 TypeScript 和 Node.js 开发。后台服务通过[腾讯官方 Node.js SDK](https://github.com/tencent-connect/qqbot-nodejs) 维持 WebSocket 连接，使用 `node:sqlite` 持久化事件。历史查询只覆盖本机实际收到的消息，无法补拉离线期间的聊天记录。
 
-通知队列每 10 秒检查一次，每批最多合并 20 个事件。WinApp 通过 Windows UI Automation 定位 Dot 窗口，Gmail 通过 Nodemailer 发送邮件。两种通知都只携带事件标识和必要的提示信息，不含 QQ 消息正文或附件。
+首条新待办入库后，后台用固定的 200 毫秒窗口合并连续消息，每批最多 20 个事件。通知执行期间到达的新待办在上一批结束后接着处理。后台仍每 10 秒检查队列，处理漏掉的唤醒和到期重试。WinApp 通过 Windows UI Automation 定位 Dot 窗口，Gmail 通过 Nodemailer 发送邮件。两种通知都只携带事件标识和必要的提示信息，不含 QQ 消息正文或附件。
 
 Dot 负责理解消息和决定如何回应。CLI 独立读取数据库、检查发送权限和请求 ID，再调用 [QQ 官方 HTTP API](https://bot.q.qq.com/wiki/develop/api-v2/) 发送消息。`qbot` 本身不调用大语言模型，无需配置 OpenAI API Key。

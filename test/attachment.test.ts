@@ -4,7 +4,7 @@ import { mkdtemp, rm, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { event, openStore, receive, view } from "../src/store.ts";
-import { download } from "../src/attachment.ts";
+import { download, inspectImages } from "../src/attachment.ts";
 import type { InboundMessage } from "@tencent-connect/qqbot-nodejs";
 
 test("attachment selection, local cache and pending state", async (t) => {
@@ -71,4 +71,38 @@ test("attachment selection, local cache and pending state", async (t) => {
   assert.equal(item.state, "pending");
   assert.equal(item.attachments[1].index, 1);
   assert.doesNotMatch(JSON.stringify([item, result]), /token=private/);
+
+  const multi = receive(db, "mock", {
+    kind: "c2c",
+    messageId: "2",
+    author: { id: "test" },
+    content: "",
+    rawEventType: "C2C_MESSAGE_CREATE",
+    attachments: [{ ...a, content_type: "text/plain" }, a, a, a, a, a],
+  } as InboundMessage)!;
+  const row = event(db, multi);
+  const attachments = view(row).attachments;
+  let requests = 0;
+  const images = await inspectImages(
+    row,
+    attachments,
+    async () => {
+      if (++requests === 2) throw Error("token=private");
+      return new Response(png);
+    },
+    root,
+  );
+  assert.equal(requests, 4);
+  assert.deepEqual(images[0], attachments[0]);
+  assert.deepEqual(images[2], {
+    ...attachments[2],
+    error: "ATTACHMENT_UNAVAILABLE",
+  });
+  assert.deepEqual(images[5], {
+    ...attachments[5],
+    error: "AUTO_DOWNLOAD_LIMIT",
+  });
+  assert.doesNotMatch(JSON.stringify(images), /token=private/);
+  assert.equal((await download(db, multi, 4, http, root)).cached, true);
+  assert.equal((await download(db, multi, 5, http, root)).cached, false);
 });

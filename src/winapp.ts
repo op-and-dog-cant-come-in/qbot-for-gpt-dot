@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { check, Failure } from "./store.ts";
 import type { WinappResult } from "@microsoft/winappcli";
+import type { dotReader, Snapshot } from "./dot-reader.ts";
 
 type UI = Pick<
   typeof import("@microsoft/winappcli"),
@@ -42,6 +43,8 @@ export async function dot(
   text?: string,
   driver?: UI,
   stillPending: () => boolean = () => true,
+  mark?: (stage: "writing" | "confirming") => void,
+  reader?: ReturnType<typeof dotReader>,
 ) {
   let wrote = false,
     invoked = false;
@@ -55,18 +58,6 @@ export async function dot(
       signal: AbortSignal.timeout(25000),
       on: "local",
     };
-    const windows = await parse<{ processName: string; hwnd: number }[]>(
-      ui.uiListWindows({ ...options, app: "ChatGPT" }),
-    );
-    const handles = windows
-      .filter(
-        (w) =>
-          w.processName === "ChatGPT" &&
-          Number.isSafeInteger(w.hwnd) &&
-          w.hwnd > 0,
-      )
-      .map((w) => w.hwnd);
-    check(handles.length, "WINAPP_NO_WINDOW");
     async function find(type: string, window: number) {
       const result = await parse<{ matches: Item[]; hasMore: boolean }>(
         ui.uiSearch({ ...options, window, type, max: 1000 }),
@@ -82,16 +73,41 @@ export async function dot(
     }
     const isDot = (docs: Item[]) =>
       docs.length === 1 && docs[0].name?.trim().toLowerCase() === "dot";
-    const matches = (
-      await Promise.all(
-        handles.map(async (hwnd) =>
-          isDot(await find("Document", hwnd)) ? hwnd : null,
-        ),
-      )
-    ).filter((x) => x !== null);
-    check(matches.length, "WINAPP_NOT_DOT");
-    check(matches.length === 1, "WINAPP_AMBIGUOUS");
-    const window = matches[0];
+    async function discover() {
+      const windows = await parse<{ processName: string; hwnd: number }[]>(
+        ui.uiListWindows({ ...options, app: "ChatGPT" }),
+      );
+      const handles = windows
+        .filter(
+          (w) =>
+            w.processName === "ChatGPT" &&
+            Number.isSafeInteger(w.hwnd) &&
+            w.hwnd > 0,
+        )
+        .map((w) => w.hwnd);
+      check(handles.length, "WINAPP_NO_WINDOW");
+      const matches = (
+        await Promise.all(
+          handles.map(async (hwnd) =>
+            isDot(await find("Document", hwnd)) ? hwnd : null,
+          ),
+        )
+      ).filter((x) => x !== null);
+      check(matches.length, "WINAPP_NOT_DOT");
+      check(matches.length === 1, "WINAPP_AMBIGUOUS");
+      return matches[0];
+    }
+    let snapshot: Snapshot | undefined;
+    if (reader) {
+      try {
+        snapshot = await reader.probe(options.signal);
+      } catch (e) {
+        // Only a broken helper can fall back. Never override a UI safety check.
+        if (!(e instanceof Failure && e.message === "WINAPP_UNAVAILABLE"))
+          throw e;
+      }
+    }
+    const window = snapshot?.window ?? (await discover());
     const opts = { ...options, window };
     async function editor() {
       const [docs, edits] = await Promise.all([
@@ -121,27 +137,47 @@ export async function dot(
       (await find("Button", window)).filter(
         (b) => b.isInvokable && ["发送", "Send"].includes(b.name),
       );
-    const edit = await editor();
-    const [value, existing] = await Promise.all([read(edit), buttons()]);
+    const edit = snapshot?.edit ?? (await editor());
+    const [value, existing] = snapshot
+      ? [snapshot.text.replace(/\r?\n$/, ""), snapshot.buttons]
+      : await Promise.all([read(edit), buttons()]);
     check(empty(value) && !existing.length, "WINAPP_DRAFT");
     if (text === undefined) return { ready: true };
     check(text && stillPending(), "NOT_PENDING");
+    mark?.("writing");
     wrote = true;
     await ui.uiSetValue({ ...opts, selector: edit, type: "Edit", value: text });
-    const send = await buttons();
-    check(send.length === 1, "WINAPP_SEND_BUTTON");
-    const [current, actual] = await Promise.all([editor(), read(edit)]);
-    check(
-      edit === current && actual === text && stillPending(),
-      "WINAPP_CHANGED",
-    );
+    let selector: string;
+    if (snapshot && reader) {
+      const after = await reader.probe(options.signal);
+      check(
+        after.cached &&
+          after.window === window &&
+          after.identity === snapshot.identity &&
+          after.edit === edit &&
+          after.text.replace(/\r?\n$/, "") === text &&
+          after.buttons.length === 1 &&
+          stillPending(),
+        "WINAPP_CHANGED",
+      );
+      selector = after.buttons[0];
+    } else {
+      const send = await buttons();
+      check(send.length === 1, "WINAPP_SEND_BUTTON");
+      const [current, actual] = await Promise.all([editor(), read(edit)]);
+      check(
+        edit === current && actual === text && stillPending(),
+        "WINAPP_CHANGED",
+      );
+      selector = send[0].selector;
+    }
     invoked = true;
     // Never invoke again. A transport error may occur after the click.
     let clicked = false;
     try {
       await ui.uiInvoke({
         ...opts,
-        selector: send[0].selector,
+        selector,
         type: "Button",
       });
       clicked = true;
@@ -149,11 +185,27 @@ export async function dot(
       /* Only a matching receipt can resolve this. */
     }
     // Confirmation has its own budget even when discovery consumed most of the first one.
+    mark?.("confirming");
     const signal = AbortSignal.timeout(15000);
     options.signal = signal;
     opts.signal = signal;
     for (let i = 0; i < 3 && !signal.aborted; i++) {
       await sleep(250 * (i + 1));
+      if (i === 0 && clicked && snapshot && reader) {
+        try {
+          const receipt = await reader.probe(signal);
+          if (
+            receipt.cached &&
+            receipt.window === window &&
+            receipt.identity === snapshot.identity &&
+            !receipt.buttons.length &&
+            empty(receipt.text.replace(/\r?\n$/, ""))
+          )
+            return { submitted: true };
+        } catch {
+          // The editor may disappear while Dot starts working. Check history below.
+        }
+      }
       try {
         if (!isDot(await find("Document", window))) break;
         // The composer can disappear while Dot starts processing. Look for
@@ -181,6 +233,7 @@ export async function dot(
     }
     throw new Failure("WINAPP_UNKNOWN");
   } catch (e) {
+    reader?.close();
     if (invoked) throw new Failure("WINAPP_UNKNOWN");
     if (wrote) throw new Failure("WINAPP_CHECK_DRAFT");
     if (e instanceof Failure) throw e;

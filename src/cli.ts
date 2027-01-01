@@ -9,17 +9,26 @@ import {
   openStore,
   worker,
   event,
+  history,
+  ack,
   view,
   Failure,
   check,
 } from "./store.ts";
 import { start, run, restart } from "./daemon.ts";
-import { contacts, lookup, manage, summary, permitted } from "./contacts.ts";
-import { send } from "./send.ts";
+import {
+  contacts,
+  forConversation,
+  lookup,
+  manage,
+  summary,
+  permitted,
+} from "./contacts.ts";
+import { replyKey, send } from "./send.ts";
 import { gmail, mailStatus } from "./mail.ts";
 import { notification, selectMode } from "./notify.ts";
 import { dot } from "./winapp.ts";
-import { download } from "./attachment.ts";
+import { download, inspectImages } from "./attachment.ts";
 import pkg from "../package.json" with { type: "json" };
 
 const help = [
@@ -34,6 +43,8 @@ const help = [
   "contact allow|deny|unbind --target ALIAS",
   "inbox [--target ALIAS] [--limit N]",
   "get --event-id ID",
+  "inspect --event-id ID [--context N] [--no-images]",
+  "respond --event-id ID --stdin [--type text|markdown|card] [--dry-run]",
   "attachment download --event-id ID --index N",
   "history (--conversation REF | --target ALIAS) [--before ID] [--limit N]",
   "ack --event-id ID --state handled|ignored",
@@ -51,9 +62,11 @@ function args() {
         json: { type: "boolean" },
         stdin: { type: "boolean" },
         "dry-run": { type: "boolean" },
+        "no-images": { type: "boolean" },
         ...Object.fromEntries(
           [
             "limit",
+            "context",
             "index",
             "event-id",
             "conversation",
@@ -75,6 +88,7 @@ function args() {
 async function main() {
   const { values: v, positionals: pos } = args();
   const command = pos.join(" ");
+  check(command === "inspect" || (v.context === undefined && !v["no-images"]));
   if (v.help || (!command && !v.version) || command === "help")
     return { commands: [...help, "conversations [--limit N]"] };
   if (v.version || command === "version") return { version: pkg.version };
@@ -222,32 +236,65 @@ async function main() {
     }
     case "get":
       return view(event(db, id()));
+    case "inspect": {
+      check(
+        Object.keys(v).every((k) =>
+          ["event-id", "context", "no-images", "json"].includes(k),
+        ),
+      );
+      const count = v.context ?? "0";
+      check(
+        typeof count === "string" &&
+          /^(0|[1-9]\d?)$/.test(count) &&
+          Number(count) <= 50,
+      );
+      const source = event(db, id());
+      const message = view(source);
+      const conversation = String(message.conversation);
+      const contact = forConversation(db, conversation);
+      const requestId = replyKey(id());
+      const sendStatus =
+        db.prepare("SELECT status FROM sent WHERE requestId=?").get(requestId)
+          ?.status ?? null;
+      if (
+        contact?.canSend &&
+        message.state === "pending" &&
+        !sendStatus &&
+        !v["no-images"] &&
+        message.attachments.length
+      )
+        message.attachments = await inspectImages(source, message.attachments);
+      return {
+        active,
+        connection: active ? row!.connection : "stopped",
+        message,
+        target: contact?.alias ?? null,
+        canSend: contact?.canSend ?? false,
+        requestId,
+        sendStatus,
+        context:
+          contact?.canSend && Number(count)
+            ? history(db, conversation, Number(count), source)
+            : [],
+      };
+    }
     case "history": {
       check((v.target === undefined) !== (v.conversation === undefined));
       const conversation =
         v.target === undefined
           ? req("conversation")
           : lookup(db, req("target")).conversation;
-      const before = v.before ? event(db, req("before")) : null;
-      check(!before || before.conversation === conversation, "TARGET_MISMATCH");
-      return db
-        .prepare(
-          "SELECT * FROM messages WHERE conversation=? AND rowid<? ORDER BY rowid DESC LIMIT ?",
-        )
-        .all(conversation, before?.rowid ?? Number.MAX_SAFE_INTEGER, limit)
-        .map(view);
+      return history(
+        db,
+        conversation,
+        limit,
+        v.before ? event(db, req("before")) : undefined,
+      );
     }
     case "ack": {
       const state = req("state");
-      check(["handled", "ignored"].includes(state));
-      check(
-        db
-          .prepare(
-            "UPDATE messages SET state=?,mail=CASE WHEN mail='queued' THEN 'cancelled' ELSE mail END WHERE eventId=? AND state='pending'",
-          )
-          .run(state, id()).changes,
-        "NOT_PENDING",
-      );
+      check(state === "handled" || state === "ignored");
+      check(ack(db, id(), state), "NOT_PENDING");
       return { eventId: id(), state };
     }
     case "send status": {
@@ -259,16 +306,17 @@ async function main() {
       check(result, "REQUEST_NOT_FOUND");
       return result;
     }
+    case "respond":
     case "send":
     case "reply": {
+      const autoAck = command === "respond";
       check(
         Object.keys(v).every((k) =>
           [
-            "target",
+            ...(autoAck ? [] : ["target", "request-id"]),
             "json",
             "type",
             "stdin",
-            "request-id",
             "dry-run",
             "event-id",
           ].includes(k),
@@ -277,18 +325,34 @@ async function main() {
       check(
         v.stdin &&
           !process.stdin.isTTY &&
-          (command === "reply" || !v["event-id"]),
+          (command !== "send" || v["event-id"] === undefined),
       );
-      return send(db, {
-        target: req("target"),
+      const eventId = command === "send" ? undefined : id();
+      const target = autoAck
+        ? forConversation(db, String(event(db, id()).conversation))?.alias
+        : req("target");
+      check(target, "SEND_DENIED");
+      const requestId = autoAck ? replyKey(id()) : req("request-id");
+      const result = await send(db, {
+        autoAck,
+        target,
         type: v.type === undefined ? "text" : req("type"),
-        eventId: command === "reply" ? id() : undefined,
-        requestId: req("request-id"),
+        eventId,
+        requestId,
         dry: !!v["dry-run"],
         text: readFileSync(0, "utf8")
           .replace(/^\uFEFF/, "")
           .replace(/\r?\n$/, ""),
       });
+      return autoAck
+        ? {
+            ...result,
+            target,
+            eventId,
+            requestId,
+            state: event(db, id()).state,
+          }
+        : result;
     }
     default:
       throw new Failure("INVALID_ARGUMENT");

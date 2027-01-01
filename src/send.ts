@@ -1,4 +1,4 @@
-import { type DB, check, event, hash, Failure } from "./store.ts";
+import { type DB, ack, check, event, hash, Failure } from "./store.ts";
 import { permitted } from "./contacts.ts";
 
 type Params = {
@@ -8,7 +8,19 @@ type Params = {
   type?: string;
   requestId: string;
   dry: boolean;
+  autoAck?: boolean;
 };
+export const replyKey = (eventId: string) => "reply-" + eventId;
+function transaction(db: DB, write: () => void) {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    write();
+    db.exec("COMMIT");
+  } catch (e) {
+    db.exec("ROLLBACK");
+    throw e;
+  }
+}
 export async function send(
   db: DB,
   p: Params,
@@ -17,6 +29,8 @@ export async function send(
 ) {
   const binding = (allow ?? permitted(db)).get(p.target);
   check(binding, "SEND_DENIED");
+  const pendingId = p.autoAck ? p.eventId : undefined;
+  if (p.autoAck) check(pendingId && p.requestId === replyKey(pendingId));
   const { conversation } = binding;
   const row = p.eventId
     ? event(db, p.eventId)
@@ -47,10 +61,14 @@ export async function send(
       previous.status === "accepted",
       previous.status === "rejected" ? "SEND_REJECTED" : "SEND_UNKNOWN",
     );
+    if (pendingId && !p.dry) ack(db, pendingId, "handled");
     return { status: "duplicate", messageId: previous.messageId };
   }
   if (p.eventId)
-    check(row.state === "pending" || row.state === "stored", "EVENT_CLOSED");
+    check(
+      row.state === "pending" || (!p.autoAck && row.state === "stored"),
+      "EVENT_CLOSED",
+    );
   if (p.dry)
     return {
       status: "preview",
@@ -89,15 +107,20 @@ export async function send(
     ...message,
     ...(p.eventId ? { msg_id: row.msgId, msg_seq: 1 } : {}),
   };
-  if (!allow)
-    check(
-      permitted(db).get(p.target)?.conversation === conversation,
-      "SEND_DENIED",
-    );
-  const reserved = db
-    .prepare("INSERT OR IGNORE INTO sent VALUES(?,?,'unknown',NULL)")
-    .run(p.requestId, digest);
-  check(reserved.changes, "REQUEST_CONFLICT");
+  // Authorization and pending state may have changed while fetching the token.
+  transaction(db, () => {
+    if (!allow)
+      check(
+        permitted(db).get(p.target)?.conversation === conversation,
+        "SEND_DENIED",
+      );
+    if (pendingId)
+      check(event(db, pendingId).state === "pending", "EVENT_CLOSED");
+    const reserved = db
+      .prepare("INSERT OR IGNORE INTO sent VALUES(?,?,'unknown',NULL)")
+      .run(p.requestId, digest);
+    check(reserved.changes, "REQUEST_CONFLICT");
+  });
   let status = "unknown",
     messageId: string | null = null;
   try {
@@ -117,11 +140,14 @@ export async function send(
   } catch {
     /* Ambiguous transport failure. Never resend. */
   }
-  db.prepare("UPDATE sent SET status=?,messageId=? WHERE requestId=?").run(
-    status,
-    messageId,
-    p.requestId,
-  );
+  transaction(db, () => {
+    db.prepare("UPDATE sent SET status=?,messageId=? WHERE requestId=?").run(
+      status,
+      messageId,
+      p.requestId,
+    );
+    if (pendingId && status === "accepted") ack(db, pendingId, "handled");
+  });
   check(
     status === "accepted",
     status === "unknown" ? "SEND_UNKNOWN" : "SEND_REJECTED",

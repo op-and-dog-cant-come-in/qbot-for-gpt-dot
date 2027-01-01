@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { setImmediate as flush } from "node:timers/promises";
+import { notificationPump } from "../src/daemon.ts";
 import { openStore, receive, Failure } from "../src/store.ts";
 import {
   deliver,
@@ -11,6 +13,72 @@ import {
 import { envelope } from "../src/mail.ts";
 import { dot, probeText, matchesNotice } from "../src/winapp.ts";
 import type { InboundMessage } from "@tencent-connect/qqbot-nodejs";
+
+test("notifications coalesce for 200ms, serialize bursts and cancel on stop", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const first = Promise.withResolvers<boolean>();
+  let calls = 0;
+  const pump = notificationPump(async () => {
+    calls++;
+    if (calls === 1) return first.promise;
+    return false;
+  }, assert.fail);
+  pump.wake();
+  t.mock.timers.tick(199);
+  pump.wake();
+  pump.poll();
+  assert.equal(calls, 0);
+  t.mock.timers.tick(1);
+  assert.equal(calls, 1);
+  pump.wake();
+  pump.wake();
+  t.mock.timers.tick(1000);
+  assert.equal(calls, 1);
+  first.resolve(false);
+  await flush();
+  assert.equal(calls, 2);
+  pump.wake();
+  await pump.stop();
+  t.mock.timers.tick(500);
+  pump.poll();
+  assert.equal(calls, 2);
+});
+
+test("fallback drains full batches and respects retry deadlines", async () => {
+  const { db } = fixture();
+  for (let i = 2; i <= 21; i++)
+    receive(db, "fake", {
+      kind: "c2c",
+      author: { id: "private-user" },
+      content: "private",
+      messageId: String(i),
+      rawEventType: "C2C_MESSAGE_CREATE",
+    } as InboundMessage);
+  const batches: number[] = [];
+  const pump = notificationPump(
+    () =>
+      deliver(
+        db,
+        async (ids) => {
+          batches.push(ids.length);
+          if (batches.length === 1) throw new Failure("WINAPP_NO_WINDOW");
+        },
+        "winapp",
+      ),
+    assert.fail,
+  );
+  pump.poll();
+  await flush();
+  assert.deepEqual(batches, [20, 1]);
+  pump.poll();
+  await flush();
+  assert.deepEqual(batches, [20, 1]);
+  db.exec("UPDATE messages SET nextTry=0");
+  pump.poll();
+  await flush();
+  assert.deepEqual(batches, [20, 1, 20]);
+  await pump.stop();
+});
 
 function mock() {
   const state = {
@@ -97,6 +165,93 @@ function mock() {
   };
   return { state, driver };
 }
+function cachedMock() {
+  const { driver, state } = mock();
+  let captured = false;
+  const counts = { captures: 0, closes: 0, probes: 0 };
+  const reader = {
+    async probe() {
+      counts.probes++;
+      if (state.secondDot) throw new Failure("WINAPP_AMBIGUOUS");
+      const cached = captured;
+      if (!cached) counts.captures++;
+      captured = true;
+      return {
+        window: state.name === "dot" ? 25 : 42,
+        identity: "edit-1",
+        edit: "消息",
+        cached,
+        text: state.draft + "\n",
+        buttons: state.draft ? ["发送"] : [],
+      };
+    },
+    close() {
+      counts.closes++;
+      captured = false;
+    },
+  };
+  return {
+    driver,
+    state,
+    reader,
+    counts,
+    send: () => dot(probeText, driver, undefined, undefined, reader),
+  };
+}
+
+test("persistent reader reuses Dot across sends without legacy window searches", async (t) => {
+  const { driver, state, send, counts } = cachedMock();
+  const list = t.mock.method(driver, "uiListWindows");
+  const search = t.mock.method(driver, "uiSearch");
+  for (let i = 0; i < 2; i++)
+    assert.deepEqual(await send(), { submitted: true });
+  assert.equal(counts.captures, 1);
+  assert.equal(state.submits, 2);
+  assert.equal(list.mock.callCount(), 0);
+  assert.equal(search.mock.callCount(), 0);
+  state.draft = "user draft";
+  await assert.rejects(send(), /WINAPP_DRAFT/);
+  assert.equal(state.writes, 2);
+  assert.equal(state.draft, "user draft");
+  state.draft = "";
+  await send();
+  assert.equal(counts.captures, 2);
+});
+
+test("persistent reader rejects multiple windows and never switches windows after writing", async () => {
+  const { state, counts, send } = cachedMock();
+  state.secondDot = true;
+  await assert.rejects(send(), /WINAPP_AMBIGUOUS/);
+  assert.equal(state.writes, 0);
+  state.secondDot = false;
+  state.change = true;
+  await assert.rejects(send(), /WINAPP_CHECK_DRAFT/);
+  assert.equal(state.writes, 1);
+  assert.equal(state.submits, 0);
+  assert.equal(counts.closes, 2);
+});
+
+test("reader loss only falls back before writing and never repeats an ambiguous click", async () => {
+  const { state, reader, send } = cachedMock();
+  const probe = reader.probe;
+  reader.probe = async () => {
+    throw new Failure("WINAPP_UNAVAILABLE");
+  };
+  await send();
+  assert.equal(state.submits, 1);
+  reader.probe = async () =>
+    state.draft ? Promise.reject(new Failure("WINAPP_UNAVAILABLE")) : probe();
+  await assert.rejects(send(), /WINAPP_CHECK_DRAFT/);
+  assert.equal(state.writes, 2);
+  assert.equal(state.submits, 1);
+  state.draft = "";
+  state.ambiguous = true;
+  reader.probe = probe;
+  await assert.rejects(send(), /WINAPP_UNKNOWN/);
+  assert.equal(state.submits, 2);
+  assert.equal(state.writes, 3);
+});
+
 test("desktop check is read-only, sends once on Dot only", async () => {
   const { driver, state } = mock();
   assert.deepEqual(await dot(undefined, driver), { ready: true });
@@ -164,6 +319,8 @@ test("offline and non-Dot wait without losing events, stale events expire", asyn
   assert.equal(row().mail, "queued");
   assert.equal(row().tries, 0);
   assert.equal(notification(db).lastError, "WINAPP_NOT_DOT");
+  assert.equal(notification(db).lastTiming?.submitMs, null);
+  assert.equal(notification(db).lastTiming?.confirmMs, null);
   selectMode(db, "off");
   await dispatch(db);
   assert.equal(row().mail, "queued");
@@ -187,6 +344,7 @@ test("unknown submit never retries", async () => {
 
 test("daemon dispatch sends only an event envelope to the separate Dot window", async (t) => {
   const { db, row, id } = fixture();
+  assert.equal(notification(db).lastTiming, null);
   const { driver, state } = mock();
   let text = "";
   const write = driver.uiSetValue;
@@ -203,6 +361,22 @@ test("daemon dispatch sends only an event envelope to the separate Dot window", 
   );
   assert.equal(state.submits, 1);
   assert.ok(notification(db).lastSubmitted);
+  const timing = notification(db).lastTiming!;
+  assert.equal(timing.mode, "winapp");
+  assert.equal(timing.batchSize, 1);
+  assert.equal(timing.finishedAt, notification(db).lastSubmitted);
+  const parts = [
+    timing.queueMs,
+    timing.prepareMs,
+    timing.submitMs,
+    timing.confirmMs,
+  ];
+  assert.ok(parts.every((ms) => typeof ms === "number" && ms >= 0));
+  assert.equal(
+    timing.totalMs,
+    parts.map(Number).reduce((a, b) => a + b),
+  );
+  assert.doesNotMatch(JSON.stringify(timing), /evt_|private/);
   await dispatch(db, driver);
   assert.equal(state.submits, 1);
 });

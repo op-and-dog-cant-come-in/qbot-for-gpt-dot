@@ -9,7 +9,15 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { check, Failure, event, hash, home, type DB } from "./store.ts";
+import {
+  check,
+  Failure,
+  event,
+  hash,
+  home,
+  type DB,
+  type view,
+} from "./store.ts";
 import type { InboundMessage } from "@tencent-connect/qqbot-nodejs";
 
 const limit = 10 * 1024 * 1024;
@@ -65,14 +73,26 @@ async function fetchImage(url: URL, http: typeof fetch) {
   }
 }
 
-export async function download(
-  db: DB,
+async function prepareCache(root: string) {
+  const dir = join(root, "attachments");
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  for (const name of await readdir(dir)) {
+    if (!/^[0-9a-f]{64}\.(png|jpg|webp|gif)$/.test(name)) continue;
+    const file = join(dir, name);
+    const info = await stat(file).catch(() => null);
+    if (info && info.mtimeMs < Date.now() - 86400000)
+      await rm(file, { force: true }).catch(() => {});
+  }
+  return dir;
+}
+
+async function loadImage(
+  msg: InboundMessage,
   eventId: string,
   index: number,
-  http = fetch,
-  root = home,
+  http: typeof fetch,
+  cache: () => Promise<string>,
 ) {
-  const msg: InboundMessage = JSON.parse(String(event(db, eventId).payload));
   const a = msg.attachments?.[index];
   check(a, "ATTACHMENT_NOT_FOUND");
   const type = a.content_type?.toLowerCase();
@@ -89,16 +109,8 @@ export async function download(
       !url.password,
     "UNTRUSTED_ATTACHMENT_HOST",
   );
-  const dir = join(root, "attachments");
-  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const dir = await cache();
   const path = join(dir, hash(eventId, String(index), a.url) + "." + ext);
-  for (const name of await readdir(dir)) {
-    if (!/^[0-9a-f]{64}\.(png|jpg|webp|gif)$/.test(name)) continue;
-    const file = join(dir, name);
-    const info = await stat(file).catch(() => null);
-    if (info && info.mtimeMs < Date.now() - 86400000)
-      await rm(file, { force: true }).catch(() => {});
-  }
   const result = { eventId, index, type, path };
   const cached = await stat(path).catch(() => null);
   if (
@@ -117,4 +129,49 @@ export async function download(
     await rm(tmp, { force: true });
   }
   return { ...result, size: data.length, cached: false };
+}
+
+export async function download(
+  db: DB,
+  eventId: string,
+  index: number,
+  http = fetch,
+  root = home,
+) {
+  const msg: InboundMessage = JSON.parse(String(event(db, eventId).payload));
+  return loadImage(msg, eventId, index, http, () => prepareCache(root));
+}
+
+export async function inspectImages(
+  row: ReturnType<typeof event>,
+  attachments: ReturnType<typeof view>["attachments"],
+  http = fetch,
+  root = home,
+) {
+  const msg: InboundMessage = JSON.parse(String(row.payload));
+  let directory: Promise<string> | undefined;
+  const cache = () => (directory ??= prepareCache(root));
+  let remaining = 4;
+  return Promise.all(
+    attachments.map(async (a) => {
+      if (typeof a.type !== "string" || !formats.has(a.type.toLowerCase()))
+        return a;
+      if (remaining-- <= 0) return { ...a, error: "AUTO_DOWNLOAD_LIMIT" };
+      try {
+        const { path, cached } = await loadImage(
+          msg,
+          String(row.eventId),
+          a.index,
+          http,
+          cache,
+        );
+        return { ...a, path, cached };
+      } catch (e) {
+        return {
+          ...a,
+          error: e instanceof Failure ? e.message : "ATTACHMENT_UNAVAILABLE",
+        };
+      }
+    }),
+  );
 }

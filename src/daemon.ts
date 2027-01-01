@@ -2,8 +2,17 @@ import { QQBot } from "@tencent-connect/qqbot-nodejs";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { type DB, check, worker, receive, Failure, home } from "./store.ts";
+import {
+  type DB,
+  check,
+  worker,
+  receive,
+  needsNotification,
+  Failure,
+  home,
+} from "./store.ts";
 import { dispatch } from "./notify.ts";
+import { dotReader } from "./dot-reader.ts";
 
 export async function start(db: DB) {
   const id = randomUUID();
@@ -43,6 +52,49 @@ export async function restart(db: DB) {
   }
   return start(db);
 }
+// The first event starts a fixed window. New arrivals never push it back.
+export function notificationPump(
+  sendBatch: () => Promise<boolean | undefined>,
+  onError: (e: unknown) => void,
+) {
+  let timer: NodeJS.Timeout | undefined;
+  let sending: Promise<void> | undefined;
+  let again = false;
+  let stopped = false;
+  function poll() {
+    if (stopped || sending || timer) return;
+    sending = sendBatch()
+      .then((more) => {
+        if (more) again = true;
+      })
+      .catch(onError)
+      .finally(() => {
+        sending = undefined;
+        if (again) {
+          again = false;
+          poll();
+        }
+      });
+  }
+  function wake() {
+    if (stopped || timer) return;
+    if (sending) {
+      again = true;
+      return;
+    }
+    timer = setTimeout(() => {
+      timer = undefined;
+      poll();
+    }, 200);
+  }
+  function stop() {
+    stopped = true;
+    clearTimeout(timer);
+    return sending;
+  }
+  return { wake, poll, stop };
+}
+
 export async function run(
   db: DB,
   appId: string,
@@ -62,33 +114,36 @@ export async function run(
   const fault = (code: string) => {
     db.prepare("UPDATE worker SET fault=? WHERE owner=?").run(code, id);
   };
+  const reader = dotReader();
+  const pump = notificationPump(
+    async () => {
+      if (!db.prepare("SELECT 1 FROM worker WHERE owner=? AND stop=0").get(id))
+        return;
+      return dispatch(db, undefined, reader);
+    },
+    (err) => fault(err instanceof Failure ? err.message : "OUTBOX_ERROR"),
+  );
   bot.on("message", (_, m) => {
     try {
-      receive(db, appId, m);
+      if (receive(db, appId, m) && needsNotification(m)) pump.wake();
     } catch {
       fault("STORE_FAILED");
     }
   });
   bot.on("error", () => fault("GATEWAY_ERROR"));
-  let sending: Promise<void> | undefined;
   let next = 0;
   const timer = setInterval(() => {
     const ok = db
       .prepare("UPDATE worker SET beat=?,connection=? WHERE owner=? AND stop=0")
       .run(Date.now(), bot.connectionState, id);
     if (!ok.changes) {
+      pump.stop();
       bot.stop();
       return;
     }
-    if (!sending && Date.now() >= next) {
+    if (Date.now() >= next) {
       next = Date.now() + 10000;
-      sending = dispatch(db)
-        .catch((err) =>
-          fault(err instanceof Failure ? err.message : "OUTBOX_ERROR"),
-        )
-        .finally(() => {
-          sending = undefined;
-        });
+      pump.poll();
     }
   }, 1000);
   process.once("SIGINT", () => bot.stop());
@@ -99,7 +154,8 @@ export async function run(
     fault("START_FAILED");
   } finally {
     clearInterval(timer);
-    await sending;
+    await pump.stop();
+    reader.close();
     db.prepare("UPDATE worker SET connection='stopped' WHERE owner=?").run(id);
   }
 }

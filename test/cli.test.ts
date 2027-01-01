@@ -1,7 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  writeFileSync,
+  rmSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -46,6 +52,16 @@ test("daemon, inbox, whitelist, preview, history and restart", async () => {
     assert.equal(items.length, 2);
     assert.equal(cli("status").messages, 3);
     const { conversation, eventId } = items[0];
+    const inspect = (...opts: string[]) =>
+      cli("inspect", "--event-id", eventId, ...opts);
+    const respond = (...opts: string[]) =>
+      cli("respond", "--event-id", eventId, "--stdin", ...opts);
+    assert.equal(inspect().target, null);
+    assert.deepEqual(inspect("--context", "5").context, []);
+    assert.throws(() => respond(), { stdout: /SEND_DENIED/ });
+    assert.throws(() => inspect("--context", "51"), {
+      stdout: /INVALID_ARGUMENT/,
+    });
     const friend = items[1].eventId;
     const contact = (action: string, ...opts: string[]) =>
       cli("contact", action, "--target", "friend", ...opts);
@@ -62,9 +78,11 @@ test("daemon, inbox, whitelist, preview, history and restart", async () => {
       false,
     );
     assert.equal(cli("targets").length, 0);
+    assert.equal(cli("inspect", "--event-id", friend).canSend, false);
     assert.equal(cli("history", "--target", "friend")[0].eventId, friend);
     assert.equal(cli("inbox", "--target", "friend").length, 1);
     assert.equal(contact("allow").canSend, true);
+    assert.equal(cli("inspect", "--event-id", friend).target, "friend");
     assert.equal(cli("targets")[0].alias, "friend");
     assert.equal(contact("deny").canSend, false);
     assert.equal(contact("unbind").removed, true);
@@ -96,7 +114,42 @@ test("daemon, inbox, whitelist, preview, history and restart", async () => {
       ).text,
       "测试",
     );
-    cli("ack", "--event-id", eventId, "--state", "handled");
+    assert.deepEqual(inspect("--no-images").message, items[0]);
+    assert.equal(existsSync(join(dir, "attachments")), false);
+    const info = inspect("--context", "5");
+    assert.equal(info.target, "test");
+    assert.equal(info.canSend, true);
+    assert.equal(info.connection, "connected");
+    assert.equal(info.message.content, items[0].content);
+    const [image, failed] = info.message.attachments;
+    assert.equal(image.cached, false);
+    assert.ok(existsSync(image.path));
+    assert.equal(failed.error, "UNTRUSTED_ATTACHMENT_HOST");
+    assert.equal(failed.path, undefined);
+    assert.equal(inspect().message.attachments[0].cached, true);
+    assert.equal(readdirSync(join(dir, "attachments")).length, 1);
+    assert.equal(info.context[0].attachments[0].path, undefined);
+    assert.doesNotMatch(JSON.stringify(info), /gchat\.qpic|example\.org/);
+    assert.equal(info.context.length, 1);
+    assert.equal(info.context[0].state, "stored");
+    assert.deepEqual(inspect().context, []);
+    assert.throws(() => respond("--target", "test"), {
+      stdout: /INVALID_ARGUMENT/,
+    });
+    assert.throws(() => respond("--request-id", "other"), {
+      stdout: /INVALID_ARGUMENT/,
+    });
+    assert.equal(respond("--dry-run").status, "preview");
+    assert.equal(inspect().sendStatus, null);
+    const sent = respond();
+    assert.equal(sent.messageId, "group-reply");
+    assert.equal(sent.status, "accepted");
+    assert.equal(sent.state, "handled");
+    assert.equal(sent.requestId, "reply-" + eventId);
+    assert.equal(respond().status, "duplicate");
+    assert.equal(inspect().sendStatus, "accepted");
+    assert.equal(inspect().message.state, "handled");
+    assert.deepEqual(inspect().message.attachments, items[0].attachments);
     await stop();
     cli("start");
     assert.equal(cli("inbox").length, 1);
@@ -172,6 +225,88 @@ test("denied, wrong target, accepted, duplicate, conflict, unknown", async () =>
   await assert.rejects(run, /SEND_UNKNOWN/);
   await assert.rejects(run, /SEND_UNKNOWN/);
   assert.equal(n, 2);
+});
+
+test("respond leaves rejected and uncertain events pending without retrying", async () => {
+  process.env.appId = process.env.appSecret = "mock";
+  for (const [code, error] of [
+    [400, "SEND_REJECTED"],
+    [503, "SEND_UNKNOWN"],
+  ] as const) {
+    const { db, eventId, conversation } = fixture();
+    const list = new Map([["friend", { conversation, number: "123" }]]);
+    let posts = 0;
+    const run = () =>
+      send(
+        db,
+        {
+          autoAck: true,
+          eventId,
+          target: "friend",
+          text: "ok",
+          requestId: "reply-" + eventId,
+          dry: false,
+        },
+        list,
+        async (url) => {
+          if (String(url).endsWith("getAppAccessToken"))
+            return Response.json({ access_token: "mock" });
+          posts++;
+          return new Response(null, { status: code });
+        },
+      );
+    for (let i = 0; i < 2; i++) await assert.rejects(run, new RegExp(error));
+    assert.equal(posts, 1);
+    assert.equal(
+      db.prepare("SELECT state FROM messages").get()?.state,
+      "pending",
+    );
+  }
+});
+
+test("respond checks pending after auth and recovers an accepted reply without resending", async () => {
+  process.env.appId = process.env.appSecret = "mock";
+  const { db, eventId, conversation } = fixture();
+  const list = new Map([["friend", { conversation, number: "123" }]]);
+  const p = {
+    autoAck: true,
+    eventId,
+    target: "friend",
+    text: "ok",
+    requestId: "reply-" + eventId,
+    dry: false,
+  };
+  await assert.rejects(
+    send(db, p, list, async () => {
+      db.exec("UPDATE messages SET state='ignored'");
+      return Response.json({ access_token: "mock" });
+    }),
+    /EVENT_CLOSED/,
+  );
+  assert.equal(db.prepare("SELECT * FROM sent").get(), undefined);
+  db.exec("UPDATE messages SET state='stored'");
+  await assert.rejects(send(db, { ...p, dry: true }, list), /EVENT_CLOSED/);
+  db.exec("UPDATE messages SET state='pending'");
+  await send(db, { ...p, autoAck: false }, list, async () =>
+    Response.json({ access_token: "mock", id: "sent" }),
+  );
+  const offline = async () => {
+    throw Error("unexpected retry");
+  };
+  await assert.rejects(
+    send(db, { ...p, text: "changed" }, list, offline),
+    /REQUEST_CONFLICT/,
+  );
+  await send(db, { ...p, dry: true }, list, offline);
+  assert.equal(
+    db.prepare("SELECT state FROM messages").get()?.state,
+    "pending",
+  );
+  assert.equal((await send(db, p, list, offline)).status, "duplicate");
+  assert.equal(
+    db.prepare("SELECT mail FROM messages").get()?.mail,
+    "cancelled",
+  );
 });
 
 test("Gmail verification sends nothing and notification carries no chat text", async (t) => {

@@ -41,6 +41,9 @@ export function openStore(app: string, memory = false) {
  id INTEGER PRIMARY KEY CHECK(id=1), mode TEXT CHECK(mode IN ('off','mail','winapp')),
  lastError TEXT, lastSubmitted TEXT);
  INSERT OR IGNORE INTO notification_settings(id) VALUES(1);
+ CREATE TABLE IF NOT EXISTS notification_timing(
+ id INTEGER PRIMARY KEY CHECK(id=1),mode TEXT,finishedAt TEXT,batchSize INTEGER,
+ queueMs INTEGER,prepareMs INTEGER,submitMs INTEGER,confirmMs INTEGER,totalMs INTEGER);
  CREATE TABLE IF NOT EXISTS contacts(
  alias TEXT PRIMARY KEY, conversation TEXT UNIQUE NOT NULL, number TEXT NOT NULL,
  scope TEXT NOT NULL, canSend INTEGER NOT NULL DEFAULT 0, UNIQUE(scope,number));
@@ -52,6 +55,9 @@ export function openStore(app: string, memory = false) {
   return db;
 }
 export type DB = DatabaseSync;
+export function needsNotification(m: InboundMessage) {
+  return m.kind === "c2c" || mentioned(m);
+}
 export function receive(db: DB, app: string, m: InboundMessage) {
   const group = m.kind === "group";
   check(group || m.kind === "c2c", "UNSUPPORTED_SCOPE");
@@ -60,7 +66,7 @@ export function receive(db: DB, app: string, m: InboundMessage) {
   const conversation =
     (group ? "group_" : "user_") + hash(app, m.kind, peer).slice(0, 24);
   const sender = "member_" + hash(conversation, m.author.id).slice(0, 24);
-  const wake = !group || mentioned(m);
+  const wake = needsNotification(m);
   const eventId = "evt_" + randomUUID();
   // The message and its pending delivery are one atomic SQLite write.
   const result = db
@@ -88,6 +94,27 @@ export function event(db: DB, id: string) {
     .get(id);
   check(row, "EVENT_NOT_FOUND");
   return row;
+}
+export function history(
+  db: DB,
+  conversation: string,
+  limit: number,
+  before?: ReturnType<typeof event>,
+) {
+  check(!before || before.conversation === conversation, "TARGET_MISMATCH");
+  return db
+    .prepare(
+      "SELECT * FROM messages WHERE conversation=? AND rowid<? ORDER BY rowid DESC LIMIT ?",
+    )
+    .all(conversation, before?.rowid ?? Number.MAX_SAFE_INTEGER, limit)
+    .map(view);
+}
+export function ack(db: DB, id: string, state: "handled" | "ignored") {
+  return db
+    .prepare(
+      "UPDATE messages SET state=?,mail=CASE WHEN mail='queued' THEN 'cancelled' ELSE mail END WHERE eventId=? AND state='pending'",
+    )
+    .run(state, id).changes;
 }
 export function view(row: ReturnType<typeof event>) {
   const m: InboundMessage = JSON.parse(String(row.payload));
