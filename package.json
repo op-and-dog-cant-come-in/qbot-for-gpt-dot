@@ -1,0 +1,39 @@
+{
+  "name": "qbot-for-agent",
+  "version": "0.1.0",
+  "description": "面向 AI Agent 的 QQ 机器人命令行工具，支持消息收发、本地历史与事件通知。",
+  "os": ["win32"],
+  "type": "module",
+  "engines": {
+    "node": ">=24.12.0"
+  },
+  "bin": {
+    "qbot": "./dist/cli.js"
+  },
+  "files": [
+    "dist/*.js",
+    "README.md",
+    "skills/qbot/SKILL.md",
+    "skills/qbot/agents/openai.yaml",
+    "allowlist.example.json"
+  ],
+  "scripts": {
+    "qbot": "node src/cli.ts",
+    "test": "node --test test/*.test.ts",
+    "check": "tsc --noEmit",
+    "build": "tsc",
+    "prepack": "pnpm build",
+    "release": "pnpm check && pnpm test && pnpm pack --pack-destination release && node scripts/verify-release.mjs"
+  },
+  "dependencies": {
+    "@microsoft/winappcli": "0.9.0",
+    "@tencent-connect/qqbot-nodejs": "^1.1.0",
+    "nodemailer": "^11.4.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "@types/nodemailer": "^8.0.2",
+    "prettier": "^3.10.3",
+    "typescript": "^5.9.3"
+  }
+}

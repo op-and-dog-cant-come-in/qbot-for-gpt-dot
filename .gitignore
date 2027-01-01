@@ -1,0 +1,15 @@
+.env
+.env.*
+!/.env.example
+node_modules/
+.qbot/
+allowlist.json
+profiles/
+profile/
+.local/
+release/
+dist/
+*.tgz
+*.sqlite*
+*.db*
+*.log

@@ -1,0 +1,4 @@
+interface:
+  display_name: "QQ 机器人"
+  short_description: "读取本地 QQ 事件，在已授权的会话中通过 qbot 回复消息"
+  default_prompt: "使用 $qbot 检查指定事件，确认会话和权限后处理。"

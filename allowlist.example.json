@@ -1,0 +1,4 @@
+{
+  "test": {"number":"123456789","conversation":"group_REPLACE"},
+  "friend": {"number":"987654321","conversation":"user_REPLACE"}
+}
