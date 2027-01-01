@@ -49,11 +49,7 @@ export function desktopNotice(ids: string[]) {
   validateIds(ids);
   return `QQ 有 ${ids.length} 条新消息，请用 qbot 查看并按约定处理。事件 ID 为 ${ids.join("、")}`;
 }
-export async function dispatch(
-  db: DB,
-  driver?: Parameters<typeof dot>[1],
-  reader?: Parameters<typeof dot>[4],
-) {
+export async function dispatch(db: DB, reader?: Parameters<typeof dot>[0]) {
   const { mode } = notification(db);
   if (mode !== "winapp") reader?.close();
   if (mode === "off") return;
@@ -61,7 +57,8 @@ export async function dispatch(
     return deliver(
       db,
       async (ids, pending, mark) => {
-        await dot(desktopNotice(ids), driver, pending, mark, reader);
+        check(reader, "WINAPP_UNAVAILABLE");
+        await dot(reader, desktopNotice(ids), pending, mark);
       },
       mode,
     );

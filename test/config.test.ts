@@ -31,6 +31,12 @@ test("global paths ignore working directory and init preserves personal files", 
     assert.equal(readFileSync(profile, "utf8"), "private");
     assert.equal(run("doctor").credentialsPresent, true);
     assert.equal(run("doctor").skill, true);
+    assert.equal(run("doctor").powerShellInstalled, true);
+    assert.throws(() => run("notify", "use", "winapp", "--background"), {
+      stdout: /INVALID_ARGUMENT/,
+    });
+    assert.equal(run("notify", "use", "winapp").mode, "winapp");
+    assert.equal("background" in run("status").notification, false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

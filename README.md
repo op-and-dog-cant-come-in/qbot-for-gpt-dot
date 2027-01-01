@@ -20,12 +20,12 @@
 
 ### 1. 安装 CLI
 
-需要 Windows x64 或 ARM64、[Node.js](https://nodejs.org/) 24.12 或更高版本，以及 npm。安装时 npm 会下载依赖，包括 WinApp，无需另装 WinApp CLI、pnpm 或 QQ 桌面客户端。
+需要 Windows x64 或 ARM64、[Node.js](https://nodejs.org/) 24.12 或更高版本，以及 npm。桌面通知使用系统自带的 Windows PowerShell 和 UI Automation，无需单独安装 WinApp CLI。
 
-从 [GitHub Releases](https://github.com/op-and-dog-cant-come-in/qbot-for-gpt-dot/releases) 下载 `qbot-for-agent-0.1.0.tgz`，在下载目录中运行以下命令完成全局安装和初始化。
+可在 [GitHub Releases](https://github.com/op-and-dog-cant-come-in/qbot-for-gpt-dot/releases) 查看已发布的版本，也可从源码运行 `pnpm release` 生成安装包。在 `qbot-for-agent-0.2.0.tgz` 所在目录中运行以下命令完成全局安装和初始化。
 
 ```powershell
-npm install -g ./qbot-for-agent-0.1.0.tgz
+npm install -g ./qbot-for-agent-0.2.0.tgz
 qbot version
 qbot init
 ```
@@ -119,9 +119,9 @@ qbot status
 
 如果 Dot 未打开、存在多个 Dot 页面或输入框已有草稿，提醒会留在队列中等待重试。发送结果不确定时，服务会停止自动重发，可通过 `qbot status` 的 `notification.lastError` 和 `qbot inbox` 排查。
 
-第一次投递桌面提醒时，后台会启动隐藏的 Windows PowerShell 只读助手，通过 UI Automation 缓存 Dot 窗口。后续提醒复用同一助手和窗口，仍会检查窗口归属、其他 Dot 窗口、当前页面和草稿。窗口失效时重新定位。写入和点击仍由 WinApp CLI 执行，写入后还会核对窗口、输入框和提醒全文。助手不可用时，仅在尚未写入前可回退到原 WinApp 流程。
+首次投递桌面提醒时，qbot 启动隐藏的 Windows PowerShell 助手，通过 UI Automation 定位 Dot 窗口、写入提醒并调用发送按钮。后续提醒复用同一助手和窗口，每次仍核对窗口归属、页面、输入框和草稿。窗口失效时重新定位，停服或切换通知方式后助手退出。
 
-窗口缓存只保存在内存中。通知失败时清除缓存，下次投递重新定位。停服或后台检测到通知方式切换后，助手会退出。独立运行的 `qbot notify check winapp` 仍检查原 WinApp 路径，不能用于测量后台复用窗口的耗时。
+窗口可能在发送时自动切到前台。最小化后若应用不再提供可访问的控件，提醒会留在队列中。可用 `qbot notify check winapp` 检查当前输入框是否可用。若返回 WINAPP_CHECK_DRAFT 或 WINAPP_UNKNOWN，请先核对草稿和会话记录，避免重复发送。
 
 查看最近一批通知的耗时（毫秒）：
 
@@ -298,13 +298,12 @@ sequenceDiagram
         DB-->>CLI: 返回查询结果
         CLI-->>Dot: JSON
         opt 需要回复且目标已授权
-            Dot->>CLI: 提交回复和请求 ID
+            Dot->>CLI: respond 提交事件 ID 和回复
             CLI->>QQ: HTTP API 发送回复
             QQ-->>CLI: 返回发送结果
+            CLI->>DB: 记录发送结果，成功后标记已处理
             CLI-->>Dot: JSON
         end
-        Dot->>CLI: 标记已处理或忽略
-        CLI->>DB: 更新待办状态
     end
 ```
 

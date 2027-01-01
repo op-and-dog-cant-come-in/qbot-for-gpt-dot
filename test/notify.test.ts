@@ -11,7 +11,8 @@ import {
   desktopNotice,
 } from "../src/notify.ts";
 import { envelope } from "../src/mail.ts";
-import { dot, probeText, matchesNotice } from "../src/winapp.ts";
+import { uiEnvironment, type Snapshot } from "../src/dot-reader.ts";
+import { dot } from "../src/winapp.ts";
 import type { InboundMessage } from "@tencent-connect/qqbot-nodejs";
 
 test("notifications coalesce for 200ms, serialize bursts and cancel on stop", async (t) => {
@@ -80,201 +81,6 @@ test("fallback drains full batches and respects retry deadlines", async () => {
   await pump.stop();
 });
 
-function mock() {
-  const state = {
-    name: "dot",
-    draft: "",
-    submits: 0,
-    writes: 0,
-    duplicate: false,
-    secondDot: false,
-    change: false,
-    ambiguous: false,
-    missing: false,
-  };
-  const result = async (data: object) => ({
-    stdout: JSON.stringify(data),
-    exitCode: 0,
-    stderr: "",
-  });
-  const button = {
-    type: "Button",
-    name: "发送",
-    selector: "b",
-    isInvokable: true,
-  };
-  const edit = {
-    type: "Edit",
-    name: "消息",
-    selector: "e",
-    isEditable: true,
-    className: "ProseMirror",
-  };
-  const driver = {
-    uiListWindows: () =>
-      result([
-        { processName: "ChatGPT", hwnd: 7 },
-        { processName: "ChatGPT", hwnd: 25 },
-      ]),
-    uiSearch: ({ type, window }: any) => {
-      if (window === 7 && type === "Document")
-        return result({
-          matches: [
-            {
-              type,
-              name: state.secondDot ? "Dot" : "Codex",
-              selector: "doc-other",
-              isEnabled: true,
-              isOffscreen: false,
-            },
-          ],
-        });
-      assert.equal(window, 25);
-      const rows =
-        type === "Document"
-          ? [{ type, name: state.name, selector: "doc" }]
-          : type === "Edit"
-            ? state.duplicate
-              ? [edit, edit]
-              : [edit]
-            : state.draft && !state.missing
-              ? [button]
-              : [];
-      return result({
-        matches: rows.map((x) => ({
-          ...x,
-          isEnabled: true,
-          isOffscreen: false,
-        })),
-        hasMore: false,
-      });
-    },
-    uiGetValue: () => result({ text: (state.draft || "发送消息") + "\n" }),
-    uiSetValue: ({ value }: any) => {
-      state.writes++;
-      state.draft = value;
-      if (state.change) state.name = "project";
-      return result({});
-    },
-    uiInvoke: () => {
-      state.submits++;
-      if (state.ambiguous) throw Error("private");
-      state.draft = "";
-      return result({});
-    },
-  };
-  return { state, driver };
-}
-function cachedMock() {
-  const { driver, state } = mock();
-  let captured = false;
-  const counts = { captures: 0, closes: 0, probes: 0 };
-  const reader = {
-    async probe() {
-      counts.probes++;
-      if (state.secondDot) throw new Failure("WINAPP_AMBIGUOUS");
-      const cached = captured;
-      if (!cached) counts.captures++;
-      captured = true;
-      return {
-        window: state.name === "dot" ? 25 : 42,
-        identity: "edit-1",
-        edit: "消息",
-        cached,
-        text: state.draft + "\n",
-        buttons: state.draft ? ["发送"] : [],
-      };
-    },
-    close() {
-      counts.closes++;
-      captured = false;
-    },
-  };
-  return {
-    driver,
-    state,
-    reader,
-    counts,
-    send: () => dot(probeText, driver, undefined, undefined, reader),
-  };
-}
-
-test("persistent reader reuses Dot across sends without legacy window searches", async (t) => {
-  const { driver, state, send, counts } = cachedMock();
-  const list = t.mock.method(driver, "uiListWindows");
-  const search = t.mock.method(driver, "uiSearch");
-  for (let i = 0; i < 2; i++)
-    assert.deepEqual(await send(), { submitted: true });
-  assert.equal(counts.captures, 1);
-  assert.equal(state.submits, 2);
-  assert.equal(list.mock.callCount(), 0);
-  assert.equal(search.mock.callCount(), 0);
-  state.draft = "user draft";
-  await assert.rejects(send(), /WINAPP_DRAFT/);
-  assert.equal(state.writes, 2);
-  assert.equal(state.draft, "user draft");
-  state.draft = "";
-  await send();
-  assert.equal(counts.captures, 2);
-});
-
-test("persistent reader rejects multiple windows and never switches windows after writing", async () => {
-  const { state, counts, send } = cachedMock();
-  state.secondDot = true;
-  await assert.rejects(send(), /WINAPP_AMBIGUOUS/);
-  assert.equal(state.writes, 0);
-  state.secondDot = false;
-  state.change = true;
-  await assert.rejects(send(), /WINAPP_CHECK_DRAFT/);
-  assert.equal(state.writes, 1);
-  assert.equal(state.submits, 0);
-  assert.equal(counts.closes, 2);
-});
-
-test("reader loss only falls back before writing and never repeats an ambiguous click", async () => {
-  const { state, reader, send } = cachedMock();
-  const probe = reader.probe;
-  reader.probe = async () => {
-    throw new Failure("WINAPP_UNAVAILABLE");
-  };
-  await send();
-  assert.equal(state.submits, 1);
-  reader.probe = async () =>
-    state.draft ? Promise.reject(new Failure("WINAPP_UNAVAILABLE")) : probe();
-  await assert.rejects(send(), /WINAPP_CHECK_DRAFT/);
-  assert.equal(state.writes, 2);
-  assert.equal(state.submits, 1);
-  state.draft = "";
-  state.ambiguous = true;
-  reader.probe = probe;
-  await assert.rejects(send(), /WINAPP_UNKNOWN/);
-  assert.equal(state.submits, 2);
-  assert.equal(state.writes, 3);
-});
-
-test("desktop check is read-only, sends once on Dot only", async () => {
-  const { driver, state } = mock();
-  assert.deepEqual(await dot(undefined, driver), { ready: true });
-  assert.equal(state.writes, 0);
-  assert.deepEqual(await dot(probeText, driver), { submitted: true });
-  assert.equal(state.submits, 1);
-});
-test("rejects wrong chat, draft, ambiguity and UI changes", async () => {
-  for (const [params, code] of [
-    [{ name: "Project with Dot" }, "NOT_DOT"],
-    [{ draft: "private" }, "DRAFT"],
-    [{ duplicate: true }, "NO_EDITOR"],
-    [{ secondDot: true }, "AMBIGUOUS"],
-    [{ change: true }, "CHECK_DRAFT"],
-    [{ missing: true }, "CHECK_DRAFT"],
-  ] as const) {
-    const { driver, state } = mock();
-    Object.assign(state, params);
-    await assert.rejects(dot(probeText, driver), new RegExp("WINAPP_" + code));
-    assert.equal(state.submits, 0);
-    if (code !== "CHECK_DRAFT") assert.equal(state.writes, 0);
-  }
-});
 function fixture() {
   const db = openStore("fake", true);
   const id = receive(db, "fake", {
@@ -328,35 +134,68 @@ test("offline and non-Dot wait without losing events, stale events expire", asyn
   await deliver(db, async () => {}, "mail");
   assert.equal(row().mail, "expired");
 });
-test("unknown submit never retries", async () => {
-  const { db, row } = fixture();
-  const { driver, state } = mock();
-  state.ambiguous = true;
-  const send = async (ids: string[]) => {
-    await dot(envelope(ids), driver);
+function cachedMock() {
+  const state = {
+    draft: "",
+    change: false,
+    secondDot: false,
+    ambiguous: false,
+    submits: 0,
+    writes: 0,
+    lastText: "",
   };
-  await deliver(db, send, "winapp");
-  assert.equal(row().mail, "unknown");
-  db.exec("UPDATE messages SET nextTry=0");
-  await deliver(db, send, "winapp");
-  assert.equal(state.submits, 1);
-});
-
-test("daemon dispatch sends only an event envelope to the separate Dot window", async (t) => {
+  let captured = false;
+  const counts = { captures: 0, closes: 0 };
+  const reader = {
+    async probe(): Promise<Snapshot> {
+      if (state.secondDot) throw new Failure("WINAPP_AMBIGUOUS");
+      const cached = captured;
+      if (!cached) counts.captures++;
+      captured = true;
+      return {
+        window: state.change && state.writes ? 42 : 25,
+        identity: "edit-1",
+        edit: "消息",
+        cached,
+        minimized: true,
+        text: state.draft + "\n",
+        buttons: state.draft ? ["发送"] : [],
+      };
+    },
+    async act(
+      _signal: AbortSignal,
+      action: "write" | "invoke",
+      target: Snapshot,
+      value: string,
+    ) {
+      assert.equal(target.window, 25);
+      if (action === "write") {
+        state.writes++;
+        state.draft = state.lastText = value;
+      } else {
+        state.submits++;
+        if (state.ambiguous) throw Error("uncertain");
+        state.draft = "";
+      }
+    },
+    close() {
+      counts.closes++;
+      captured = false;
+    },
+  };
+  return { state, reader, counts, send: () => dot(reader, "测试提醒") };
+}
+test("desktop checks are read-only and use the same driver as dispatch", async () => {
   const { db, row, id } = fixture();
+  const { reader, state } = cachedMock();
+  assert.deepEqual(await dot(reader), { ready: true, minimized: true });
+  assert.equal(state.writes, 0);
   assert.equal(notification(db).lastTiming, null);
-  const { driver, state } = mock();
-  let text = "";
-  const write = driver.uiSetValue;
-  t.mock.method(driver, "uiSetValue", (args: any) => {
-    assert.equal(args.window, 25);
-    text = args.value;
-    return write(args);
-  });
-  await dispatch(db, driver);
+  assert.throws(() => desktopNotice(["private text"]));
+  await dispatch(db, reader);
   assert.equal(row().mail, "sent");
   assert.equal(
-    text,
+    state.lastText,
     "QQ 有 1 条新消息，请用 qbot 查看并按约定处理。事件 ID 为 " + id,
   );
   assert.equal(state.submits, 1);
@@ -377,73 +216,97 @@ test("daemon dispatch sends only an event envelope to the separate Dot window", 
     parts.map(Number).reduce((a, b) => a + b),
   );
   assert.doesNotMatch(JSON.stringify(timing), /evt_|private/);
-  await dispatch(db, driver);
+  await dispatch(db, reader);
   assert.equal(state.submits, 1);
 });
 
-test("WinApp recognizes split event text even if invoke loses its response", async () => {
-  const { id } = fixture();
-  const { state, driver } = mock();
-  state.ambiguous = true;
-  const search = driver.uiSearch;
-  driver.uiSearch = async (opts) => {
-    if (opts.type === "Text")
-      return {
-        stdout: JSON.stringify({
-          matches: [
-            { type: "Text", name: "事件 ID 为 " },
-            { type: "Text", name: id },
-          ],
-        }),
-        exitCode: 0,
-        stderr: "",
+test("desktop delivery protects drafts and never repeats ambiguous clicks", async () => {
+  for (const scenario of ["offline", "draft", "change", "ambiguous"]) {
+    const { db, row } = fixture();
+    const { reader, state } = cachedMock();
+    selectMode(db, "winapp");
+    if (scenario === "offline")
+      reader.probe = async () => {
+        throw new Failure("WINAPP_UNAVAILABLE");
       };
-    return search(opts);
-  };
-  assert.deepEqual(await dot(desktopNotice([id]), driver), { submitted: true });
-  assert.equal(state.submits, 1);
-  assert.equal(
-    matchesNotice(desktopNotice([id]), [{ type: "Edit", name: id }]),
-    false,
-  );
-  assert.equal(
-    matchesNotice(desktopNotice([id]), [{ type: "Text", name: "evt_wrong" }]),
-    false,
-  );
-  assert.throws(() => desktopNotice(["untrusted"]));
+    if (scenario === "draft") state.draft = "private";
+    if (scenario === "change") state.change = true;
+    if (scenario === "ambiguous") state.ambiguous = true;
+    await dispatch(db, reader);
+    if (scenario === "offline" || scenario === "draft") {
+      assert.equal(row().mail, "queued");
+      assert.equal(state.writes, 0);
+    } else {
+      assert.equal(row().mail, "unknown");
+      assert.equal(state.writes, 1);
+      db.exec("UPDATE messages SET nextTry=0");
+      await dispatch(db, reader);
+      assert.equal(state.writes, 1);
+    }
+    assert.equal(state.submits, scenario === "ambiguous" ? 1 : 0);
+  }
 });
 
-test("background driver hides all processes, preserves arguments and normalizes empty searches", async () => {
-  const { backgroundDriver } = await import("../src/hidden-winapp.ts");
-  const calls: string[] = [];
-  const driver = backgroundDriver(async (_exe, args, options) => {
-    assert.equal(options.windowsHide, true);
-    assert.equal(options.shell, false);
-    assert.equal(options.env.appSecret, undefined);
-    calls.push(args[1]);
-    if (args[1] === "search")
-      throw Object.assign(new Error(), {
-        code: 1,
-        stdout: '{"matchCount":0,"matches":[]}',
-      });
-    if (args[1] === "set-value") assert.equal(args[3], '中文 "$test"');
-    return { stdout: "{}", stderr: "" };
-  });
-  await driver.uiListWindows({ app: "ChatGPT" });
-  const result = await driver.uiSearch({ window: 2, type: "Document" });
-  assert.deepEqual(JSON.parse(result.stdout).matches, []);
-  await driver.uiGetValue({ window: 2, selector: "test" });
-  await driver.uiSetValue({
-    window: 2,
-    selector: "test",
-    value: '中文 "$test"',
-  });
-  await driver.uiInvoke({ window: 2, selector: "test" });
-  assert.deepEqual(calls, [
-    "list-windows",
-    "search",
-    "get-value",
-    "set-value",
-    "invoke",
-  ]);
+test("persistent reader reuses Dot across sends", async () => {
+  const { state, send, counts } = cachedMock();
+  for (let i = 0; i < 2; i++)
+    assert.deepEqual(await send(), { submitted: true });
+  assert.equal(counts.captures, 1);
+  assert.equal(state.submits, 2);
+  state.draft = "user draft";
+  await assert.rejects(send(), /WINAPP_DRAFT/);
+  assert.equal(state.writes, 2);
+  assert.equal(state.draft, "user draft");
+  state.draft = "";
+  await send();
+  assert.equal(counts.captures, 2);
+});
+
+test("persistent reader rejects multiple windows and never switches windows after writing", async () => {
+  const { state, counts, send } = cachedMock();
+  state.secondDot = true;
+  await assert.rejects(send(), /WINAPP_AMBIGUOUS/);
+  assert.equal(state.writes, 0);
+  state.secondDot = false;
+  state.change = true;
+  await assert.rejects(send(), /WINAPP_CHECK_DRAFT/);
+  assert.equal(state.writes, 1);
+  assert.equal(state.submits, 0);
+  assert.equal(counts.closes, 2);
+});
+
+test("loss of UIA after writing preserves the draft and stops", async () => {
+  const { state, reader, send } = cachedMock();
+  const probe = reader.probe;
+  reader.probe = async () => {
+    if (state.draft) throw new Failure("WINAPP_UNAVAILABLE");
+    return probe();
+  };
+  await assert.rejects(send(), /WINAPP_CHECK_DRAFT/);
+  assert.equal(state.writes, 1);
+  assert.equal(state.submits, 0);
+});
+test("pending state is checked before writing and before clicking", async () => {
+  const { state, reader } = cachedMock();
+  await assert.rejects(
+    dot(reader, "test", () => false),
+    /NOT_PENDING/,
+  );
+  assert.equal(state.writes, 0);
+  await assert.rejects(
+    dot(reader, "test", () => !state.writes),
+    /WINAPP_CHECK_DRAFT/,
+  );
+  assert.equal(state.submits, 0);
+});
+test("UIA helper receives no QQ or mail secrets", () => {
+  const env = uiEnvironment();
+  for (const key of [
+    "appId",
+    "appSecret",
+    "SMTP_USER",
+    "SMTP_PASS",
+    "DOT_EMAIL",
+  ])
+    assert.equal(env[key], undefined);
 });

@@ -119,7 +119,7 @@ export async function run(
     async () => {
       if (!db.prepare("SELECT 1 FROM worker WHERE owner=? AND stop=0").get(id))
         return;
-      return dispatch(db, undefined, reader);
+      return dispatch(db, reader);
     },
     (err) => fault(err instanceof Failure ? err.message : "OUTBOX_ERROR"),
   );

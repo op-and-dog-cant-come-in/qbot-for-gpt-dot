@@ -28,6 +28,7 @@ import { replyKey, send } from "./send.ts";
 import { gmail, mailStatus } from "./mail.ts";
 import { notification, selectMode } from "./notify.ts";
 import { dot } from "./winapp.ts";
+import { dotReader, powerShellPath } from "./dot-reader.ts";
 import { download, inspectImages } from "./attachment.ts";
 import pkg from "../package.json" with { type: "json" };
 
@@ -120,8 +121,6 @@ async function main() {
   }
   if (existsSync(env)) process.loadEnvFile(env);
   if (command === "doctor") {
-    const { getWinappCliPath } =
-      await import("@microsoft/winappcli/dist/winapp-cli-utils.js");
     return {
       version: pkg.version,
       node: process.version,
@@ -129,12 +128,19 @@ async function main() {
       home,
       envFile: existsSync(env),
       credentialsPresent: !!(process.env.appId && process.env.appSecret),
-      winappInstalled: existsSync(getWinappCliPath()),
+      powerShellInstalled: existsSync(powerShellPath()),
       mail: mailStatus(),
       skill: existsSync(paths.skill),
     };
   }
-  if (command === "notify check winapp") return dot();
+  if (command === "notify check winapp") {
+    const reader = dotReader();
+    try {
+      return await dot(reader);
+    } finally {
+      reader.close();
+    }
+  }
   if (command === "mail verify") {
     const mail = gmail();
     check(mail, "MAIL_NOT_CONFIGURED");
